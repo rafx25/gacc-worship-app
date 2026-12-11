@@ -2,7 +2,9 @@
 // Wraps the offline HTML app (app/index.html) in an Electron window and adds
 // the things a browser can't: automatic projector placement on the second
 // screen, media autoplay with sound, and a proper installed app.
-const { app, BrowserWindow, Menu, dialog, net, protocol, screen, session, shell } = require('electron');
+const { app, BrowserWindow, Menu, dialog, ipcMain, net, protocol, screen, session, shell } = require('electron');
+const { spawn } = require('child_process');
+const os = require('os');
 const fs = require('fs');
 const path = require('path');
 const { pathToFileURL } = require('url');
@@ -27,6 +29,7 @@ const webPreferences = {
   spellcheck: false,
   backgroundThrottling: false,
   autoplayPolicy: 'no-user-gesture-required',
+  preload: path.join(__dirname, 'preload.js'),
 };
 
 // Windows marks a covered or minimized window as hidden, and Chromium then pauses
@@ -255,6 +258,46 @@ function buildMenu() {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
+// Bundled ffmpeg. Inside the packaged app it lives in app.asar.unpacked (a binary can't run from the asar).
+function ffmpegPath() {
+  return require('ffmpeg-static').replace(`app.asar${path.sep}`, `app.asar.unpacked${path.sep}`);
+}
+
+// Re-encode a video Chromium can't play (WMV, old AVI/FLV, HEVC...) to H.264 MP4 and hand the bytes back.
+function registerVideoConverter() {
+  ipcMain.handle('convert-video', async (event, src) => {
+    if (typeof src !== 'string' || !fs.statSync(src, { throwIfNoEntry: false })?.isFile()) {
+      throw new Error('Video file not found.');
+    }
+    const out = path.join(os.tmpdir(), `gacc-convert-${Date.now()}-${process.pid}.mp4`);
+    const args = ['-hide_banner', '-y', '-i', src, '-map', '0:v:0', '-map', '0:a:0?', '-c:v', 'libx264', '-preset', 'veryfast',
+      '-crf', '20', '-pix_fmt', 'yuv420p', '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2', '-c:a', 'aac', '-b:a', '160k',
+      '-movflags', '+faststart', out];
+    try {
+      await new Promise((resolve, reject) => {
+        const ff = spawn(ffmpegPath(), args, { windowsHide: true });
+        let total = 0, tail = '';
+        const secs = (h, m, s) => +h * 3600 + +m * 60 + +s;
+        ff.stderr.on('data', (d) => {
+          const t = d.toString();
+          tail = (tail + t).slice(-2000);
+          const dur = /Duration: (\d+):(\d+):([\d.]+)/.exec(t);
+          if (dur) total = secs(dur[1], dur[2], dur[3]);
+          const at = /time=(\d+):(\d+):([\d.]+)/.exec(t);
+          if (at && total && !event.sender.isDestroyed()) {
+            event.sender.send('convert-progress', Math.min(99, Math.round((secs(at[1], at[2], at[3]) / total) * 100)));
+          }
+        });
+        ff.on('error', reject);
+        ff.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`Could not convert this video (ffmpeg exit ${code}). ${tail.trim().split(/\r?\n/).pop()}`))));
+      });
+      return await fs.promises.readFile(out);
+    } finally {
+      fs.promises.rm(out, { force: true }).catch(() => {});
+    }
+  });
+}
+
 function registerAppProtocol() {
   protocol.handle(SCHEME, (request) => {
     const { pathname } = new URL(request.url);
@@ -327,6 +370,7 @@ if (!app.requestSingleInstanceLock()) {
   if (process.platform === 'win32') app.setAppUserModelId('org.gacc.worship');
   app.whenReady().then(() => {
     registerAppProtocol();
+    registerVideoConverter();
     hardenSessions();
     buildMenu();
     watchDisplays();
