@@ -7,6 +7,7 @@
   "private": true,
   "main": "main.js",
   "scripts": {
+    "prepare": "node -e \"try{require('child_process').execSync('git config core.hooksPath .githooks',{stdio:'ignore'})}catch{}\"",
     "sync": "node scripts/sync-html.js",
     "start": "npm run sync && electron .",
     "dist": "npm run sync && electron-builder --win",
